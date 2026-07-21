@@ -63,8 +63,70 @@ class ContinualRunner(object):
         self.results = []
         self.mask_results = []
         self.task_cnts = []
+        self.current_task_main_snapshots = {}
+
+    @staticmethod
+    def _main_snapshot_milestones(total_epochs):
+        percentages = (20, 40, 60, 80, 100)
+        milestones = {
+            percentage: (total_epochs * percentage + 99) // 100
+            for percentage in percentages
+        }
+        if len(set(milestones.values())) != len(percentages):
+            raise ValueError(
+                'TRVG main-model snapshot milestones must be distinct: '
+                'total_epochs={}, milestones={}'.format(total_epochs, milestones)
+            )
+        return milestones
+
+    def _save_main_model_snapshot(self, percentage, completed_epoch, total_epochs):
+        if percentage in self.current_task_main_snapshots:
+            raise RuntimeError(
+                'Duplicate TRVG main-model snapshot: task={}, percentage={}'.format(
+                    self.seen_tasks, percentage
+                )
+            )
+        snapshot_state = {
+            name: tensor.detach().clone().cpu()
+            for name, tensor in self.model.state_dict().items()
+        }
+        self.current_task_main_snapshots[percentage] = snapshot_state
+        snapshot_dir = os.path.join(
+            self.local_path, 'main_model_snapshots', 'task_{:02d}'.format(self.seen_tasks)
+        )
+        if not os.path.exists(snapshot_dir):
+            os.makedirs(snapshot_dir)
+        snapshot_path = os.path.join(snapshot_dir, 'snapshot_{:03d}.pt'.format(percentage))
+        torch.save(
+            {
+                'task_id': int(self.seen_tasks),
+                'percentage': int(percentage),
+                'completed_epoch': int(completed_epoch),
+                'total_epochs': int(total_epochs),
+                'state_dict': snapshot_state
+            },
+            snapshot_path
+        )
+        print(
+            '[TRVG-SNAPSHOT] task={} percentage={} completed_epoch={} path={}'.format(
+                self.seen_tasks, percentage, completed_epoch, snapshot_path
+            )
+        )
 
     def train_single_task(self, train_loader, eval_loaders, verbose=True, do_evaluation=True):
+        self.current_task_main_snapshots = {}
+        save_main_snapshots = bool(self.train_params.get('save_main_snapshots', 0))
+        if save_main_snapshots:
+            snapshot_milestones = self._main_snapshot_milestones(self.train_params['epochs'])
+            completed_epoch_to_percentage = {
+                completed_epoch: percentage
+                for percentage, completed_epoch in snapshot_milestones.items()
+            }
+            print(
+                '[TRVG-SNAPSHOT-CONFIG] task={} milestones={}'.format(
+                    self.seen_tasks, snapshot_milestones
+                )
+            )
         self.model.train()
         if self.train_params['use_cuda']:
             self.model.cuda()
@@ -158,12 +220,28 @@ class ContinualRunner(object):
                 loss.backward()
                 opt.step()
                 step += 1
+            completed_epoch = i + 1
+            if save_main_snapshots and completed_epoch in completed_epoch_to_percentage:
+                self._save_main_model_snapshot(
+                    percentage=completed_epoch_to_percentage[completed_epoch],
+                    completed_epoch=completed_epoch,
+                    total_epochs=self.train_params['epochs']
+                )
             print('finish training epoch:', i)
             if do_evaluation and i % 10 == 0:
                 accs, losses = self.evaluate_model(eval_loaders=eval_loaders, on_cuda=self.use_cuda)
                 print('\taccuracy on test is:', np.mean(accs), accs, losses)
                 if len(accs) > 1:
                     print('\tprevious tasks accuracy is:', np.mean(accs[:-1]))
+        if save_main_snapshots:
+            expected_snapshot_keys = {20, 40, 60, 80, 100}
+            actual_snapshot_keys = set(self.current_task_main_snapshots.keys())
+            if actual_snapshot_keys != expected_snapshot_keys:
+                raise RuntimeError(
+                    'Incomplete TRVG main-model snapshots: task={}, actual_keys={}'.format(
+                        self.seen_tasks, sorted(actual_snapshot_keys)
+                    )
+                )
         if self.train_params['use_cuda']:
             self.model.cpu()
         del alpha

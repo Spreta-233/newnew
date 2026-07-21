@@ -65,7 +65,8 @@ def main(opts):
         'use_cuda': bool(opts.use_cuda),
         'early_stop': -1,
         'log_steps': 100,
-        'opt_type': opts.opt_type
+        'opt_type': opts.opt_type,
+        'save_main_snapshots': opts.save_main_snapshots
     }
     if opts.beta > 0:
         train_params['beta'] = opts.beta
@@ -145,6 +146,8 @@ if __name__ == '__main__':
     parser.add_argument('--aug_type', type=str, default='greedy')
     parser.add_argument('--buffer_type', type=str, default='coreset')
     parser.add_argument('--ref_sample_per_task', type=int, default=-1)
+    parser.add_argument('--save_main_snapshots', type=int, default=0,
+                        choices=[0, 1], help='save five main-model snapshots per task (default: 0)')
     parser.add_argument('--seed', type=int)
     args = parser.parse_args()
 
@@ -179,5 +182,6 @@ if __name__ == '__main__':
     print('aug type\t\t', args.aug_type)
     print('buffer type\t\t', args.buffer_type)
     print('ref sample per task\t\t', args.ref_sample_per_task)
+    print('save main snapshots\t\t', args.save_main_snapshots)
     print('seed\t\t', args.seed)
     main(opts=args)
