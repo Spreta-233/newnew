@@ -68,6 +68,11 @@ def main(opts):
         'opt_type': opts.opt_type,
         'save_main_snapshots': opts.save_main_snapshots
     }
+    trajectory_params = {
+        'enabled': bool(opts.trajectory_observer),
+        'base_quantile': float(opts.trajectory_base_quantile),
+        'eval_batch_size': int(opts.trajectory_eval_batch_size)
+    }
     if opts.beta > 0:
         train_params['beta'] = opts.beta
     if opts.runner_type == 'coreset':
@@ -84,7 +89,9 @@ def main(opts):
             replay_mode=opts.replay_mode,
             selection_transforms=eval_transforms if bool(opts.slt_wo_aug) else None,
             extra_data_mode=opts.extra_data.split(','),
-            buffer_type=opts.buffer_type
+            buffer_type=opts.buffer_type,
+            trajectory_params=trajectory_params,
+            trajectory_transforms=eval_transforms
         )
     else:
         raise ValueError('Invalid runner type')
@@ -148,8 +155,23 @@ if __name__ == '__main__':
     parser.add_argument('--ref_sample_per_task', type=int, default=-1)
     parser.add_argument('--save_main_snapshots', type=int, default=0,
                         choices=[0, 1], help='save five main-model snapshots per task (default: 0)')
+    parser.add_argument('--trajectory_observer', type=int, default=0, choices=[0, 1],
+                        help='observe per-sample main-model snapshot trajectories (default: 0)')
+    parser.add_argument('--trajectory_base_quantile', type=float, default=0.10,
+                        help='low quantile used for observed base loss (default: 0.10)')
+    parser.add_argument('--trajectory_eval_batch_size', type=int, default=128,
+                        help='snapshot trajectory evaluation batch size (default: 128)')
     parser.add_argument('--seed', type=int)
     args = parser.parse_args()
+
+    if not 0.0 <= args.trajectory_base_quantile <= 1.0:
+        parser.error('trajectory_base_quantile must be between 0.0 and 1.0 inclusive')
+    if args.trajectory_eval_batch_size <= 0:
+        parser.error('trajectory_eval_batch_size must be greater than 0')
+    if args.trajectory_observer and not args.save_main_snapshots:
+        parser.error('trajectory_observer requires save_main_snapshots=1')
+    if args.trajectory_observer and args.buffer_type != 'coreset':
+        parser.error('trajectory_observer currently requires buffer_type=coreset')
 
     utils.set_random_seed(seed=args.seed)
     print('script\t\t', 'offline_continual_learning.py')
@@ -183,5 +205,8 @@ if __name__ == '__main__':
     print('buffer type\t\t', args.buffer_type)
     print('ref sample per task\t\t', args.ref_sample_per_task)
     print('save main snapshots\t\t', args.save_main_snapshots)
+    print('trajectory observer\t\t', args.trajectory_observer)
+    print('trajectory base quantile\t\t', args.trajectory_base_quantile)
+    print('trajectory eval batch size\t\t', args.trajectory_eval_batch_size)
     print('seed\t\t', args.seed)
     main(opts=args)

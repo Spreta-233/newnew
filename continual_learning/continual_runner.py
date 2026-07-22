@@ -9,6 +9,7 @@ from torch.utils.data import Subset
 import torchvision
 
 from continual_learning import coreset_buffer
+from continual_learning import trvg_snapshot_loss
 import utils
 from dataset import single_task_dataset
 
@@ -16,7 +17,8 @@ from dataset import single_task_dataset
 class ContinualRunner(object):
     def __init__(self, local_path, model_params, transforms, train_params, selection_params, use_cuda,
                  task_dic, buffer_size, seed, replay_mode='full', selection_transforms=None,
-                 extra_data_mode=None, buffer_type='coreset'):
+                 extra_data_mode=None, buffer_type='coreset', trajectory_params=None,
+                 trajectory_transforms=None):
         # make parameters
         self.local_path = local_path
         if not os.path.exists(self.local_path):
@@ -32,6 +34,26 @@ class ContinualRunner(object):
         self.replay_mode = replay_mode
         self.extra_data_mode = extra_data_mode
         self.buffer_type = buffer_type
+        if trajectory_params is None:
+            trajectory_params = {
+                'enabled': False,
+                'base_quantile': 0.10,
+                'eval_batch_size': 128
+            }
+        self.trajectory_params = trajectory_params
+        self.trajectory_transforms = trajectory_transforms
+        if self.trajectory_params.get('enabled', False):
+            if self.buffer_type != 'coreset':
+                raise ValueError('trajectory_observer currently requires buffer_type=coreset')
+            if not bool(self.train_params.get('save_main_snapshots', 0)):
+                raise ValueError('trajectory_observer requires save_main_snapshots=1')
+            if self.trajectory_transforms is None:
+                raise ValueError('trajectory_observer requires evaluation transforms')
+        base_quantile = float(self.trajectory_params.get('base_quantile', 0.10))
+        if not 0.0 <= base_quantile <= 1.0:
+            raise ValueError('trajectory base_quantile must be between 0.0 and 1.0 inclusive')
+        if int(self.trajectory_params.get('eval_batch_size', 128)) <= 0:
+            raise ValueError('trajectory eval_batch_size must be greater than 0')
         # build model
         self.model = utils.build_model(model_params=model_params)
         # build buffer:
@@ -64,6 +86,7 @@ class ContinualRunner(object):
         self.mask_results = []
         self.task_cnts = []
         self.current_task_main_snapshots = {}
+        self.current_task_trajectory_observer = None
 
     @staticmethod
     def _main_snapshot_milestones(total_epochs):
@@ -115,6 +138,7 @@ class ContinualRunner(object):
 
     def train_single_task(self, train_loader, eval_loaders, verbose=True, do_evaluation=True):
         self.current_task_main_snapshots = {}
+        self.current_task_trajectory_observer = None
         save_main_snapshots = bool(self.train_params.get('save_main_snapshots', 0))
         if save_main_snapshots:
             snapshot_milestones = self._main_snapshot_milestones(self.train_params['epochs'])
@@ -281,6 +305,26 @@ class ContinualRunner(object):
         full_cur_y = y.numpy()
         cur_x, cur_y = next(iter(sub_loader))
         self.task_cnts.append(cur_x.shape[0])
+        if self.trajectory_params.get('enabled', False):
+            trajectory_path = os.path.join(
+                self.local_path,
+                'trajectory_observer',
+                'task_{:02d}'.format(self.seen_tasks),
+                'trajectory_observer.pt'
+            )
+            self.current_task_trajectory_observer = trvg_snapshot_loss.observe_snapshot_trajectories(
+                task_id=self.seen_tasks,
+                cur_x=cur_x,
+                cur_y=cur_y,
+                snapshots=self.current_task_main_snapshots,
+                model_params=self.model_params,
+                transforms=self.trajectory_transforms,
+                use_cuda=self.use_cuda,
+                base_quantile=float(self.trajectory_params.get('base_quantile', 0.10)),
+                eval_batch_size=int(self.trajectory_params.get('eval_batch_size', 128)),
+                id_bias=int(self.buffer.id_bias),
+                output_path=trajectory_path
+            )
         if 'beta' in self.train_params:
             temp_data = []
             for i in range(cur_x.shape[0]):
