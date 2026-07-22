@@ -76,6 +76,11 @@ def main(opts):
     trvg_selection_params = {
         'use_trajectory_loss': bool(opts.trvg_use_trajectory_loss)
     }
+    trvg_round_params = {
+        'explicit_topk': bool(opts.trvg_explicit_topk),
+        'topk': int(opts.trvg_topk),
+        'observe_n': int(opts.trvg_observe_n)
+    }
     if opts.beta > 0:
         train_params['beta'] = opts.beta
     if opts.runner_type == 'coreset':
@@ -95,7 +100,8 @@ def main(opts):
             buffer_type=opts.buffer_type,
             trajectory_params=trajectory_params,
             trajectory_transforms=eval_transforms,
-            trvg_selection_params=trvg_selection_params
+            trvg_selection_params=trvg_selection_params,
+            trvg_round_params=trvg_round_params
         )
     else:
         raise ValueError('Invalid runner type')
@@ -167,6 +173,12 @@ if __name__ == '__main__':
                         help='snapshot trajectory evaluation batch size (default: 128)')
     parser.add_argument('--trvg_use_trajectory_loss', type=int, default=0, choices=[0, 1],
                         help='use trajectory base loss as selection reference loss (default: 0)')
+    parser.add_argument('--trvg_explicit_topk', type=int, default=0, choices=[0, 1],
+                        help='use explicit TRVG per-round top-k selection (default: 0)')
+    parser.add_argument('--trvg_topk', type=int, default=1,
+                        help='samples added by each explicit TRVG selection round (default: 1)')
+    parser.add_argument('--trvg_observe_n', type=int, default=0,
+                        help='reserved Stage 5 Observe-n candidate count (default: 0)')
     parser.add_argument('--seed', type=int)
     args = parser.parse_args()
 
@@ -178,6 +190,30 @@ if __name__ == '__main__':
         parser.error('trajectory_observer requires save_main_snapshots=1')
     if args.trajectory_observer and args.buffer_type != 'coreset':
         parser.error('trajectory_observer currently requires buffer_type=coreset')
+    if args.trvg_topk < 1:
+        parser.error('trvg_topk must be greater than or equal to 1')
+    if args.trvg_observe_n < 0:
+        parser.error('trvg_observe_n must be greater than or equal to 0')
+    if args.trvg_explicit_topk:
+        if not args.trvg_use_trajectory_loss:
+            parser.error('trvg_explicit_topk requires trvg_use_trajectory_loss=1')
+        if not args.save_main_snapshots:
+            parser.error('trvg_explicit_topk requires save_main_snapshots=1')
+        if not args.trajectory_observer:
+            parser.error('trvg_explicit_topk requires trajectory_observer=1')
+        if args.buffer_type != 'coreset':
+            parser.error('trvg_explicit_topk requires buffer_type=coreset')
+        if args.runner_type != 'coreset':
+            parser.error('trvg_explicit_topk requires runner_type=coreset')
+        if args.ref_sample_per_task != 0:
+            parser.error('trvg_explicit_topk requires ref_sample_per_task=0')
+        if args.trvg_topk > args.buffer_size:
+            parser.error('trvg_explicit_topk requires trvg_topk<=buffer_size')
+        if args.trvg_observe_n != 0:
+            parser.error(
+                'TRVG Stage 4 only supports trvg_observe_n=0. '
+                'Observe-n candidates are enabled in Stage 5.'
+            )
     if args.trvg_use_trajectory_loss:
         if not args.save_main_snapshots:
             parser.error('trvg_use_trajectory_loss requires save_main_snapshots=1')
@@ -191,7 +227,7 @@ if __name__ == '__main__':
             parser.error('trvg_use_trajectory_loss requires ref_sample_per_task=0')
         if args.selection_steps <= 0:
             parser.error('TRVG stage 3 requires selection_steps greater than 0')
-        if args.selection_steps < args.buffer_size:
+        if not args.trvg_explicit_topk and args.selection_steps < args.buffer_size:
             parser.error(
                 'TRVG stage 3 requires one-sample incremental selection: '
                 'selection_steps must be greater than or equal to buffer_size'
@@ -233,5 +269,9 @@ if __name__ == '__main__':
     print('trajectory base quantile\t\t', args.trajectory_base_quantile)
     print('trajectory eval batch size\t\t', args.trajectory_eval_batch_size)
     print('TRVG use trajectory loss\t\t', args.trvg_use_trajectory_loss)
+    if args.trvg_explicit_topk:
+        print('TRVG explicit top-k\t\t', args.trvg_explicit_topk)
+        print('TRVG top-k\t\t', args.trvg_topk)
+        print('TRVG observe-n\t\t', args.trvg_observe_n)
     print('seed\t\t', args.seed)
     main(opts=args)

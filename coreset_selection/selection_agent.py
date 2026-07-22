@@ -58,6 +58,7 @@ class RhoSelectionAgent(object):
         }
         self.cur_train_file = os.path.join(self.local_path, 'cur_train.pkl')
         self.to_pil = torchvision.transforms.ToPILImage()
+        self.last_selection_audit = None
 
     def make_data_loader(self, x, y, fname, batch_size, id_list=None, id2logit=None, extra_data=None):
         """
@@ -140,7 +141,21 @@ class RhoSelectionAgent(object):
         self.ref_model = trained_model
 
     def incremental_selection(self, x, y, select_size, id_list=None, loss_dic=None, loss_dic_dump_file=None,
-                              verbose=True, class_pool=None, id2logit=None, ideal_logit=False, extra_data=None):
+                              verbose=True, class_pool=None, id2logit=None, ideal_logit=False,
+                              extra_data=None, explicit_topk=False, topk=1, observe_n=0):
+        explicit_topk = bool(explicit_topk)
+        topk = int(topk)
+        observe_n = int(observe_n)
+        if topk < 1:
+            raise ValueError('trvg_topk must be greater than or equal to 1')
+        if observe_n < 0:
+            raise ValueError('trvg_observe_n must be greater than or equal to 0')
+        if explicit_topk and observe_n != 0:
+            raise ValueError(
+                'TRVG Stage 4 only supports trvg_observe_n=0. '
+                'Observe-n candidates are enabled in Stage 5.'
+            )
+        self.last_selection_audit = None
         if select_size >= x.shape[0]:
             print('Warning: select size greater than data size', select_size, x.shape[0])
         # the id of each sample is assigned according to order.
@@ -180,6 +195,7 @@ class RhoSelectionAgent(object):
         # init model and selection
         all_selected_ids = set()
         incremental_size = max(int(select_size / self.selection_steps), 1)
+        round_addition_sizes = []
         init_model = utils.build_model(model_params=self.model_params)
         all_class_ids = get_class_dic(y=y)
         class_ids = {}
@@ -262,6 +278,15 @@ class RhoSelectionAgent(object):
             )
             init_model = result
         while len(all_selected_ids) < select_size:
+            remaining_quota = select_size - len(all_selected_ids)
+            if remaining_quota <= 0:
+                raise RuntimeError('TRVG selection remaining quota must be greater than 0')
+            if explicit_topk:
+                round_incremental_size = min(topk, remaining_quota)
+                if not 1 <= round_incremental_size <= remaining_quota:
+                    raise RuntimeError('invalid TRVG Stage 4 round_k')
+            else:
+                round_incremental_size = min(incremental_size, remaining_quota)
             id_pool = set()
             for d_id in full_ids:
                 if bool(self.only_new_data):
@@ -272,7 +297,7 @@ class RhoSelectionAgent(object):
             if bool(self.class_balance):
                 class_sizes = make_class_sizes(
                     class_ids=class_ids,
-                    incremental_size=min(incremental_size, select_size - len(all_selected_ids))
+                    incremental_size=round_incremental_size
                 )
             else:
                 class_sizes = None
@@ -288,12 +313,29 @@ class RhoSelectionAgent(object):
                 ref_loss_dic=ref_loss_dic,
                 rand_data=rand_data,
                 model=init_model,
-                incremental_size=min(incremental_size, select_size - len(all_selected_ids)),
+                incremental_size=round_incremental_size,
                 transforms=self.transforms,
                 on_cuda=self.train_params['use_cuda'],
                 loss_params=self.train_params['loss_params'],
                 class_sizes=class_sizes
             )
+            if explicit_topk:
+                selected_round_ids = [int(di[0]) for di in selected_data]
+                if len(selected_round_ids) != round_incremental_size:
+                    raise RuntimeError(
+                        'TRVG Stage 4 expected {} selected IDs, got {}'.format(
+                            round_incremental_size, len(selected_round_ids)
+                        )
+                    )
+                if len(set(selected_round_ids)) != len(selected_round_ids):
+                    raise RuntimeError('TRVG Stage 4 selected duplicate IDs in one round')
+                if any(d_id in all_selected_ids for d_id in selected_round_ids):
+                    raise RuntimeError('TRVG Stage 4 re-selected an existing ID')
+                if any(d_id not in id_pool for d_id in selected_round_ids):
+                    raise RuntimeError('TRVG Stage 4 selected an ID outside the candidate pool')
+                if any(d_id not in ref_loss_dic for d_id in selected_round_ids):
+                    raise RuntimeError('TRVG Stage 4 selected an ID without reference loss')
+                round_addition_sizes.append(len(selected_round_ids))
             flg_add = False
             for di in selected_data:
                 d_id = int(di[0])
@@ -328,6 +370,11 @@ class RhoSelectionAgent(object):
             trained_model = result
             init_model = trained_model
             print('finish selecting samples:', len(all_selected_ids))
+        if explicit_topk:
+            self.last_selection_audit = {
+                'round_count': len(round_addition_sizes),
+                'round_addition_sizes': list(round_addition_sizes)
+            }
         if len(full_data_file) > 0:
             os.remove(full_data_file)
         # get selected data

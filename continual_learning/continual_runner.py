@@ -18,7 +18,7 @@ class ContinualRunner(object):
     def __init__(self, local_path, model_params, transforms, train_params, selection_params, use_cuda,
                  task_dic, buffer_size, seed, replay_mode='full', selection_transforms=None,
                  extra_data_mode=None, buffer_type='coreset', trajectory_params=None,
-                 trajectory_transforms=None, trvg_selection_params=None):
+                 trajectory_transforms=None, trvg_selection_params=None, trvg_round_params=None):
         # make parameters
         self.local_path = local_path
         if not os.path.exists(self.local_path):
@@ -47,6 +47,13 @@ class ContinualRunner(object):
                 'use_trajectory_loss': False
             }
         self.trvg_selection_params = trvg_selection_params
+        if trvg_round_params is None:
+            trvg_round_params = {
+                'explicit_topk': False,
+                'topk': 1,
+                'observe_n': 0
+            }
+        self.trvg_round_params = trvg_round_params
         if self.trajectory_params.get('enabled', False):
             if self.buffer_type != 'coreset':
                 raise ValueError('trajectory_observer currently requires buffer_type=coreset')
@@ -68,10 +75,36 @@ class ContinualRunner(object):
                 raise ValueError('trvg_use_trajectory_loss requires ref_sample_per_task=0')
             if self.selection_params['selection_steps'] <= 0:
                 raise ValueError('TRVG stage 3 requires selection_steps greater than 0')
-            if self.selection_params['selection_steps'] < self.buffer_size:
+            if not self.trvg_round_params.get('explicit_topk', False) and \
+                    self.selection_params['selection_steps'] < self.buffer_size:
                 raise ValueError(
                     'TRVG stage 3 requires one-sample incremental selection: '
                     'selection_steps must be greater than or equal to buffer_size'
+                )
+        explicit_topk = bool(self.trvg_round_params.get('explicit_topk', False))
+        topk = int(self.trvg_round_params.get('topk', 1))
+        observe_n = int(self.trvg_round_params.get('observe_n', 0))
+        if topk < 1:
+            raise ValueError('trvg_topk must be greater than or equal to 1')
+        if observe_n < 0:
+            raise ValueError('trvg_observe_n must be greater than or equal to 0')
+        if explicit_topk:
+            if not self.trvg_selection_params.get('use_trajectory_loss', False):
+                raise ValueError('trvg_explicit_topk requires trvg_use_trajectory_loss=1')
+            if not bool(self.train_params.get('save_main_snapshots', 0)):
+                raise ValueError('trvg_explicit_topk requires save_main_snapshots=1')
+            if not self.trajectory_params.get('enabled', False):
+                raise ValueError('trvg_explicit_topk requires trajectory_observer=1')
+            if self.buffer_type != 'coreset':
+                raise ValueError('trvg_explicit_topk requires buffer_type=coreset')
+            if self.selection_params['ref_train_params'].get('ref_sample_per_task') != 0:
+                raise ValueError('trvg_explicit_topk requires ref_sample_per_task=0')
+            if topk > self.buffer_size:
+                raise ValueError('trvg_explicit_topk requires trvg_topk<=buffer_size')
+            if observe_n != 0:
+                raise ValueError(
+                    'TRVG Stage 4 only supports trvg_observe_n=0. '
+                    'Observe-n candidates are enabled in Stage 5.'
                 )
         # build model
         self.model = utils.build_model(model_params=model_params)
@@ -87,7 +120,8 @@ class ContinualRunner(object):
                 task_dic=self.task_dic,
                 seed=self.seed,
                 selection_transforms=selection_transforms,
-                extra_data_mode=self.extra_data_mode
+                extra_data_mode=self.extra_data_mode,
+                trvg_round_params=self.trvg_round_params
             )
         elif self.buffer_type == 'uniform':
             self.buffer = coreset_buffer.UniformBuffer(

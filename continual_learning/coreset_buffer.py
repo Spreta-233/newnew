@@ -14,7 +14,8 @@ import utils
 
 class CoresetBuffer(object):
     def __init__(self, local_path, model_params, transforms, selection_params, buffer_size, use_cuda,
-                 task_dic, seed, selection_transforms=None, extra_data_mode=None):
+                 task_dic, seed, selection_transforms=None, extra_data_mode=None,
+                 trvg_round_params=None):
         self.local_path = local_path
         if not os.path.exists(self.local_path):
             os.makedirs(self.local_path)
@@ -27,6 +28,13 @@ class CoresetBuffer(object):
         self.task_dic = task_dic
         self.selection_transforms = selection_transforms
         self.extra_data_mode = extra_data_mode
+        if trvg_round_params is None:
+            trvg_round_params = {
+                'explicit_topk': False,
+                'topk': 1,
+                'observe_n': 0
+            }
+        self.trvg_round_params = trvg_round_params
         # build coreset selector
         self.coreset_selector = selection_agent.RhoSelectionAgent(
             local_path=self.local_path,
@@ -56,6 +64,15 @@ class CoresetBuffer(object):
     def update_buffer(self, task_cnts, task_id, cur_x, cur_y, full_cur_x, full_cur_y, cur_id2logit=None,
                       next_x=None, next_y=None, current_task_ref_loss_dic=None):
         use_trajectory_loss = current_task_ref_loss_dic is not None
+        explicit_topk = bool(self.trvg_round_params.get('explicit_topk', False))
+        topk = int(self.trvg_round_params.get('topk', 1))
+        observe_n = int(self.trvg_round_params.get('observe_n', 0))
+        if explicit_topk:
+            print(
+                '[TRVG-STAGE4-CONFIG] task={} explicit_topk=1 topk={} observe_n={}'.format(
+                    task_id, topk, observe_n
+                )
+            )
         # distribute buffer size to each task
         task_sizes = []
         for i in range(task_id + 1):
@@ -136,7 +153,10 @@ class CoresetBuffer(object):
                 class_pool=self.task_dic[i],
                 id_list=id_pool,
                 id2logit=id2logit,
-                extra_data=extra_data
+                extra_data=extra_data,
+                explicit_topk=explicit_topk,
+                topk=topk,
+                observe_n=observe_n
             )
             self.coreset_selector.clear_path()
             # update data and id2task
@@ -198,8 +218,23 @@ class CoresetBuffer(object):
             class_pool=self.task_dic[task_id],
             id_list=cur_id_list,
             id2logit=new_id2logit,
-            extra_data=extra_data
+            extra_data=extra_data,
+            explicit_topk=explicit_topk,
+            topk=topk,
+            observe_n=observe_n
         )
+        if explicit_topk:
+            audit = self.coreset_selector.last_selection_audit
+            if audit is None:
+                raise RuntimeError('TRVG Stage 4 selection audit is missing')
+            print(
+                '[TRVG-STAGE4] task={} quota={} rounds={} additions={}'.format(
+                    task_id,
+                    cur_select_size,
+                    audit['round_count'],
+                    audit['round_addition_sizes']
+                )
+            )
         self.coreset_selector.clear_path()
         self.id_bias += cur_x.shape[0]
         self.coreset_selector.reset_ref_model()
