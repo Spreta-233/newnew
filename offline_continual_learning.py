@@ -73,6 +73,9 @@ def main(opts):
         'base_quantile': float(opts.trajectory_base_quantile),
         'eval_batch_size': int(opts.trajectory_eval_batch_size)
     }
+    trvg_selection_params = {
+        'use_trajectory_loss': bool(opts.trvg_use_trajectory_loss)
+    }
     if opts.beta > 0:
         train_params['beta'] = opts.beta
     if opts.runner_type == 'coreset':
@@ -91,7 +94,8 @@ def main(opts):
             extra_data_mode=opts.extra_data.split(','),
             buffer_type=opts.buffer_type,
             trajectory_params=trajectory_params,
-            trajectory_transforms=eval_transforms
+            trajectory_transforms=eval_transforms,
+            trvg_selection_params=trvg_selection_params
         )
     else:
         raise ValueError('Invalid runner type')
@@ -161,6 +165,8 @@ if __name__ == '__main__':
                         help='low quantile used for observed base loss (default: 0.10)')
     parser.add_argument('--trajectory_eval_batch_size', type=int, default=128,
                         help='snapshot trajectory evaluation batch size (default: 128)')
+    parser.add_argument('--trvg_use_trajectory_loss', type=int, default=0, choices=[0, 1],
+                        help='use trajectory base loss as selection reference loss (default: 0)')
     parser.add_argument('--seed', type=int)
     args = parser.parse_args()
 
@@ -172,6 +178,24 @@ if __name__ == '__main__':
         parser.error('trajectory_observer requires save_main_snapshots=1')
     if args.trajectory_observer and args.buffer_type != 'coreset':
         parser.error('trajectory_observer currently requires buffer_type=coreset')
+    if args.trvg_use_trajectory_loss:
+        if not args.save_main_snapshots:
+            parser.error('trvg_use_trajectory_loss requires save_main_snapshots=1')
+        if not args.trajectory_observer:
+            parser.error('trvg_use_trajectory_loss requires trajectory_observer=1')
+        if args.buffer_type != 'coreset':
+            parser.error('trvg_use_trajectory_loss requires buffer_type=coreset')
+        if args.runner_type != 'coreset':
+            parser.error('trvg_use_trajectory_loss requires runner_type=coreset')
+        if args.ref_sample_per_task != 0:
+            parser.error('trvg_use_trajectory_loss requires ref_sample_per_task=0')
+        if args.selection_steps <= 0:
+            parser.error('TRVG stage 3 requires selection_steps greater than 0')
+        if args.selection_steps < args.buffer_size:
+            parser.error(
+                'TRVG stage 3 requires one-sample incremental selection: '
+                'selection_steps must be greater than or equal to buffer_size'
+            )
 
     utils.set_random_seed(seed=args.seed)
     print('script\t\t', 'offline_continual_learning.py')
@@ -208,5 +232,6 @@ if __name__ == '__main__':
     print('trajectory observer\t\t', args.trajectory_observer)
     print('trajectory base quantile\t\t', args.trajectory_base_quantile)
     print('trajectory eval batch size\t\t', args.trajectory_eval_batch_size)
+    print('TRVG use trajectory loss\t\t', args.trvg_use_trajectory_loss)
     print('seed\t\t', args.seed)
     main(opts=args)

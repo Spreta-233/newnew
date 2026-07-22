@@ -54,7 +54,8 @@ class CoresetBuffer(object):
         self.id_bias = 0
 
     def update_buffer(self, task_cnts, task_id, cur_x, cur_y, full_cur_x, full_cur_y, cur_id2logit=None,
-                      next_x=None, next_y=None):
+                      next_x=None, next_y=None, current_task_ref_loss_dic=None):
+        use_trajectory_loss = current_task_ref_loss_dic is not None
         # distribute buffer size to each task
         task_sizes = []
         for i in range(task_id + 1):
@@ -108,6 +109,12 @@ class CoresetBuffer(object):
             loss_dic_file = os.path.join(self.local_path, 'ref_loss_dic' + str(i) + '.pkl')
             with open(loss_dic_file, 'rb') as fr:
                 ref_loss_dic = pickle.load(fr)
+            if use_trajectory_loss:
+                self._validate_historical_ref_loss_dic(
+                    ref_loss_dic=ref_loss_dic,
+                    id_pool=id_pool,
+                    task_id=i
+                )
             # add support for extra data
             extra_data = self.make_extra_data(
                 cur_x=cur_x,
@@ -141,22 +148,34 @@ class CoresetBuffer(object):
             id_pool.clear()
         # select current task data
         cur_select_size = self.buffer_size - pre_select_size
-        # train current ref model
-        print('\ttrain ref model for task', task_id, cur_select_size)
-        if 'ref_sample_per_task' in self.selection_params['ref_train_params'] and \
-                self.selection_params['ref_train_params']['ref_sample_per_task'] > 0:
-            extra_data = self.make_extra_ref_samples(
-                sample_per_task=self.selection_params['ref_train_params']['ref_sample_per_task'])
-        else:
-            extra_data = None
-        self.coreset_selector.train_ref_model(
-            x=full_cur_x,
-            y=full_cur_y,
-            verbose=False,
-            extra_data=extra_data,
-            log_file=os.path.join(self.local_path, 'holdout_model_loss' + str(task_id) + '.pkl')
-        )
         loss_dic_dump_file = os.path.join(self.local_path, 'ref_loss_dic' + str(task_id) + '.pkl')
+        if use_trajectory_loss:
+            self._validate_current_task_ref_loss_dic(
+                ref_loss_dic=current_task_ref_loss_dic,
+                cur_id_list=cur_id_list,
+                task_id=task_id
+            )
+            print('\tuse trajectory reference loss for task', task_id, cur_select_size)
+            self._atomic_dump_ref_loss_dic(
+                ref_loss_dic=current_task_ref_loss_dic,
+                output_path=loss_dic_dump_file
+            )
+        else:
+            # train current ref model
+            print('\ttrain ref model for task', task_id, cur_select_size)
+            if 'ref_sample_per_task' in self.selection_params['ref_train_params'] and \
+                    self.selection_params['ref_train_params']['ref_sample_per_task'] > 0:
+                extra_data = self.make_extra_ref_samples(
+                    sample_per_task=self.selection_params['ref_train_params']['ref_sample_per_task'])
+            else:
+                extra_data = None
+            self.coreset_selector.train_ref_model(
+                x=full_cur_x,
+                y=full_cur_y,
+                verbose=False,
+                extra_data=extra_data,
+                log_file=os.path.join(self.local_path, 'holdout_model_loss' + str(task_id) + '.pkl')
+            )
         # coreset selection
         print('\tselect coreset for task', task_id)
         extra_data = self.make_extra_data(
@@ -173,8 +192,8 @@ class CoresetBuffer(object):
             x=cur_x,
             y=cur_y,
             select_size=cur_select_size,
-            loss_dic=None,
-            loss_dic_dump_file=loss_dic_dump_file,
+            loss_dic=current_task_ref_loss_dic,
+            loss_dic_dump_file=None if use_trajectory_loss else loss_dic_dump_file,
             verbose=False,
             class_pool=self.task_dic[task_id],
             id_list=cur_id_list,
@@ -193,6 +212,88 @@ class CoresetBuffer(object):
         # update data
         self.data = new_data
         self.id2task = new_id2task
+
+    @staticmethod
+    def _validate_current_task_ref_loss_dic(ref_loss_dic, cur_id_list, task_id):
+        if not isinstance(ref_loss_dic, dict):
+            raise TypeError(
+                'TRVG stage 3 current task {} reference loss must be a dictionary'.format(task_id)
+            )
+        expected_ids = set(cur_id_list)
+        actual_ids = set(ref_loss_dic.keys())
+        if actual_ids != expected_ids:
+            missing_ids = sorted(expected_ids - actual_ids)
+            extra_ids = sorted(actual_ids - expected_ids)
+            raise RuntimeError(
+                'TRVG stage 3 current task {} reference loss ID mismatch: '
+                'missing={}, extra={}'.format(task_id, missing_ids[:10], extra_ids[:10])
+            )
+        for d_id, loss in ref_loss_dic.items():
+            if type(d_id) is not int:
+                raise TypeError('TRVG stage 3 reference loss keys must be Python int values')
+            if type(loss) is not float:
+                raise TypeError('TRVG stage 3 reference loss values must be Python float values')
+            if not np.isfinite(loss):
+                raise ValueError(
+                    'TRVG stage 3 current task {} has non-finite reference loss for ID {}'.format(
+                        task_id, d_id
+                    )
+                )
+            if loss < 0:
+                raise ValueError(
+                    'TRVG stage 3 current task {} has negative reference loss for ID {}'.format(
+                        task_id, d_id
+                    )
+                )
+
+    @staticmethod
+    def _validate_historical_ref_loss_dic(ref_loss_dic, id_pool, task_id):
+        if not isinstance(ref_loss_dic, dict):
+            raise TypeError(
+                'TRVG stage 3 historical task {} reference loss must be a dictionary'.format(
+                    task_id
+                )
+            )
+        missing_ids = [d_id for d_id in id_pool if d_id not in ref_loss_dic]
+        if missing_ids:
+            raise RuntimeError(
+                'TRVG stage 3 historical task {} reference loss is missing buffer IDs: {}'.format(
+                    task_id, sorted(missing_ids)[:10]
+                )
+            )
+        for d_id in id_pool:
+            loss = ref_loss_dic[d_id]
+            if type(d_id) is not int:
+                raise TypeError(
+                    'TRVG stage 3 historical reference loss keys must be Python int values'
+                )
+            if type(loss) is not float:
+                raise TypeError(
+                    'TRVG stage 3 historical reference loss values must be Python float values'
+                )
+            if not np.isfinite(loss):
+                raise ValueError(
+                    'TRVG stage 3 historical task {} has non-finite reference loss for ID {}'.format(
+                        task_id, d_id
+                    )
+                )
+            if loss < 0:
+                raise ValueError(
+                    'TRVG stage 3 historical task {} has negative reference loss for ID {}'.format(
+                        task_id, d_id
+                    )
+                )
+
+    @staticmethod
+    def _atomic_dump_ref_loss_dic(ref_loss_dic, output_path):
+        temporary_path = output_path + '.tmp'
+        try:
+            with open(temporary_path, 'wb') as fw:
+                pickle.dump(ref_loss_dic, fw)
+            os.replace(temporary_path, output_path)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
 
     def make_extra_data(self, cur_x, cur_y, cur_id_list, task_id, c_tid, task_sizes, next_x=None, next_y=None):
         extra_data = []

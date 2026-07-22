@@ -18,7 +18,7 @@ class ContinualRunner(object):
     def __init__(self, local_path, model_params, transforms, train_params, selection_params, use_cuda,
                  task_dic, buffer_size, seed, replay_mode='full', selection_transforms=None,
                  extra_data_mode=None, buffer_type='coreset', trajectory_params=None,
-                 trajectory_transforms=None):
+                 trajectory_transforms=None, trvg_selection_params=None):
         # make parameters
         self.local_path = local_path
         if not os.path.exists(self.local_path):
@@ -42,6 +42,11 @@ class ContinualRunner(object):
             }
         self.trajectory_params = trajectory_params
         self.trajectory_transforms = trajectory_transforms
+        if trvg_selection_params is None:
+            trvg_selection_params = {
+                'use_trajectory_loss': False
+            }
+        self.trvg_selection_params = trvg_selection_params
         if self.trajectory_params.get('enabled', False):
             if self.buffer_type != 'coreset':
                 raise ValueError('trajectory_observer currently requires buffer_type=coreset')
@@ -54,6 +59,20 @@ class ContinualRunner(object):
             raise ValueError('trajectory base_quantile must be between 0.0 and 1.0 inclusive')
         if int(self.trajectory_params.get('eval_batch_size', 128)) <= 0:
             raise ValueError('trajectory eval_batch_size must be greater than 0')
+        if self.trvg_selection_params.get('use_trajectory_loss', False):
+            if not self.trajectory_params.get('enabled', False):
+                raise ValueError('trvg_use_trajectory_loss requires trajectory_observer=1')
+            if self.buffer_type != 'coreset':
+                raise ValueError('trvg_use_trajectory_loss requires buffer_type=coreset')
+            if self.selection_params['ref_train_params'].get('ref_sample_per_task') != 0:
+                raise ValueError('trvg_use_trajectory_loss requires ref_sample_per_task=0')
+            if self.selection_params['selection_steps'] <= 0:
+                raise ValueError('TRVG stage 3 requires selection_steps greater than 0')
+            if self.selection_params['selection_steps'] < self.buffer_size:
+                raise ValueError(
+                    'TRVG stage 3 requires one-sample incremental selection: '
+                    'selection_steps must be greater than or equal to buffer_size'
+                )
         # build model
         self.model = utils.build_model(model_params=model_params)
         # build buffer:
@@ -298,6 +317,66 @@ class ContinualRunner(object):
         self.model.train(status)
         return accs, losses
 
+    def _build_trajectory_ref_loss_dic(self, cur_x, cur_y):
+        observer = self.current_task_trajectory_observer
+        if observer is None:
+            raise RuntimeError('TRVG stage 3 requires an in-memory trajectory observer result')
+        if not isinstance(observer, dict):
+            raise TypeError('TRVG stage 3 trajectory observer result must be a dictionary')
+        if int(observer.get('task_id', -1)) != self.seen_tasks:
+            raise RuntimeError(
+                'TRVG stage 3 observer task mismatch: expected {}, got {}'.format(
+                    self.seen_tasks, observer.get('task_id')
+                )
+            )
+        candidate_count = int(observer.get('candidate_count', -1))
+        if candidate_count <= 0:
+            raise RuntimeError('TRVG stage 3 trajectory candidate pool must not be empty')
+        if candidate_count != int(cur_x.shape[0]):
+            raise RuntimeError(
+                'TRVG stage 3 candidate count mismatch: observer={}, current={}'.format(
+                    candidate_count, cur_x.shape[0]
+                )
+            )
+        required_tensor_keys = ('global_sample_ids', 'labels', 'base_loss')
+        for key in required_tensor_keys:
+            if key not in observer or not isinstance(observer[key], torch.Tensor):
+                raise TypeError('TRVG stage 3 observer {} must be a torch tensor'.format(key))
+            if tuple(observer[key].shape) != (candidate_count,):
+                raise RuntimeError(
+                    'TRVG stage 3 observer {} shape mismatch: expected {}, got {}'.format(
+                        key, (candidate_count,), tuple(observer[key].shape)
+                    )
+                )
+        labels = observer['labels'].detach().to(device='cpu', dtype=torch.long)
+        current_labels = cur_y.detach().to(device='cpu', dtype=torch.long)
+        if not torch.equal(labels, current_labels):
+            raise RuntimeError('TRVG stage 3 observer labels do not match current candidate labels')
+        global_sample_ids = observer['global_sample_ids'].detach().to(
+            device='cpu', dtype=torch.long
+        )
+        expected_global_ids = torch.arange(candidate_count, dtype=torch.long) + int(
+            self.buffer.id_bias
+        )
+        if not torch.equal(global_sample_ids, expected_global_ids):
+            raise RuntimeError(
+                'TRVG stage 3 global sample IDs do not match the current buffer id_bias range'
+            )
+        if int(torch.unique(global_sample_ids).numel()) != candidate_count:
+            raise RuntimeError('TRVG stage 3 global sample IDs must be unique')
+        base_loss = observer['base_loss'].detach().to(device='cpu')
+        if not bool(torch.isfinite(base_loss).all()):
+            raise ValueError('TRVG stage 3 base_loss contains NaN or Inf')
+        if bool((base_loss < 0).any()):
+            raise ValueError('TRVG stage 3 base_loss must be non-negative')
+        trajectory_ref_loss_dic = {
+            int(global_id): float(loss)
+            for global_id, loss in zip(global_sample_ids.tolist(), base_loss.tolist())
+        }
+        if len(trajectory_ref_loss_dic) != candidate_count:
+            raise RuntimeError('TRVG stage 3 trajectory reference loss dictionary size mismatch')
+        return trajectory_ref_loss_dic
+
     def update_buffer(self, full_train_loader, sub_loader, next_loader=None):
         # make current x and y
         x, y = next(iter(full_train_loader))
@@ -325,6 +404,35 @@ class ContinualRunner(object):
                 id_bias=int(self.buffer.id_bias),
                 output_path=trajectory_path
             )
+        if self.trvg_selection_params.get('use_trajectory_loss', False):
+            print(
+                '[TRVG-STAGE3-CONFIG] task={} source=trajectory_base_loss '
+                'k=1 skip_reference_model=1'.format(self.seen_tasks)
+            )
+            trajectory_ref_loss_dic = self._build_trajectory_ref_loss_dic(
+                cur_x=cur_x,
+                cur_y=cur_y
+            )
+            base_losses = np.array(list(trajectory_ref_loss_dic.values()), dtype=np.float64)
+            global_ids = list(trajectory_ref_loss_dic.keys())
+            ref_loss_path = os.path.join(
+                self.local_path, 'buffer', 'ref_loss_dic' + str(self.seen_tasks) + '.pkl'
+            )
+            print(
+                '[TRVG-STAGE3] task={} candidates={} ids={}-{} base_min={:.8f} '
+                'base_mean={:.8f} base_max={:.8f} ref_loss_path={}'.format(
+                    self.seen_tasks,
+                    len(trajectory_ref_loss_dic),
+                    min(global_ids),
+                    max(global_ids),
+                    float(base_losses.min()),
+                    float(base_losses.mean()),
+                    float(base_losses.max()),
+                    ref_loss_path
+                )
+            )
+        else:
+            trajectory_ref_loss_dic = None
         if 'beta' in self.train_params:
             temp_data = []
             for i in range(cur_x.shape[0]):
@@ -364,7 +472,8 @@ class ContinualRunner(object):
                 full_cur_y=full_cur_y,
                 cur_id2logit=cur_id2logit,
                 next_x=next_x,
-                next_y=next_y
+                next_y=next_y,
+                current_task_ref_loss_dic=trajectory_ref_loss_dic
             )
         elif isinstance(self.buffer, coreset_buffer.UniformBuffer):
             self.buffer.update_buffer(
