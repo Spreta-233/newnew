@@ -6,6 +6,7 @@ import numpy as np
 
 import utils
 from continual_learning import continual_runner
+from continual_learning import trvg_ambiguity_shield
 from continual_learning import trvg_confidence_gate
 from coreset_selection import trvg_gradient_replacement
 from dataset import idataset
@@ -60,6 +61,24 @@ def main(opts):
         task_spec=str(opts.trvg_confidence_gate_tasks),
         total_task_count=len(task_dic)
     )
+    parsed_cas_task_ids = trvg_ambiguity_shield.parse_enabled_task_numbers(
+        task_spec=str(opts.trvg_cas_tasks),
+        total_task_count=len(task_dic)
+    )
+    trvg_ambiguity_shield.validate_cas_inputs(
+        enabled=bool(opts.trvg_cas),
+        confidence_enabled=bool(opts.trvg_confidence_gate),
+        save_main_snapshots=bool(opts.save_main_snapshots),
+        trajectory_observer=bool(opts.trajectory_observer),
+        use_trajectory_loss=bool(opts.trvg_use_trajectory_loss),
+        buffer_type=opts.buffer_type,
+        runner_type=opts.runner_type,
+        ref_sample_per_task=opts.ref_sample_per_task,
+        tail_quantile=opts.trvg_cas_tail_quantile,
+        shield_strength=opts.trvg_cas_shield_strength,
+        cas_task_ids=parsed_cas_task_ids,
+        confidence_task_ids=parsed_confidence_task_ids
+    )
     # modify selection params
     selection_params = make_selection_params(opts=opts)
     for k in selection_params.keys():
@@ -106,6 +125,13 @@ def main(opts):
         'high_quantile': float(opts.trvg_confidence_high_quantile),
         'gate_threshold': float(opts.trvg_confidence_gate_threshold)
     }
+    trvg_cas_params = {
+        'enabled': bool(opts.trvg_cas),
+        'enabled_task_spec': str(opts.trvg_cas_tasks),
+        'enabled_task_ids': frozenset(parsed_cas_task_ids),
+        'tail_quantile': float(opts.trvg_cas_tail_quantile),
+        'shield_strength': float(opts.trvg_cas_shield_strength)
+    }
     if opts.beta > 0:
         train_params['beta'] = opts.beta
     if opts.runner_type == 'coreset':
@@ -128,7 +154,8 @@ def main(opts):
             trvg_selection_params=trvg_selection_params,
             trvg_round_params=trvg_round_params,
             trvg_gradient_params=trvg_gradient_params,
-            trvg_confidence_params=trvg_confidence_params
+            trvg_confidence_params=trvg_confidence_params,
+            trvg_cas_params=trvg_cas_params
         )
     else:
         raise ValueError('Invalid runner type')
@@ -222,6 +249,14 @@ if __name__ == '__main__':
                         help='highest confidence-gated trajectory quantile (default: 0.20)')
     parser.add_argument('--trvg_confidence_gate_threshold', type=float, default=0.50,
                         help='normalized low-confidence gate threshold (default: 0.50)')
+    parser.add_argument('--trvg_cas', type=int, default=0, choices=[0, 1],
+                        help='enable Stage 7 Confidence-Guided Ambiguity Shield (default: 0)')
+    parser.add_argument('--trvg_cas_tasks', type=str, default='all',
+                        help='enabled 1-based task numbers: all, none, or comma list (default: all)')
+    parser.add_argument('--trvg_cas_tail_quantile', type=float, default=0.90,
+                        help='high-variability percentile tail threshold (default: 0.90)')
+    parser.add_argument('--trvg_cas_shield_strength', type=float, default=0.50,
+                        help='maximum Confidence penalty shield strength (default: 0.50)')
     parser.add_argument('--seed', type=int)
     args = parser.parse_args()
 
@@ -249,6 +284,21 @@ if __name__ == '__main__':
             buffer_size=args.buffer_size,
             similarity_threshold=args.trvg_grad_similarity_threshold,
             rvg_gap_tolerance=args.trvg_rvg_gap_tolerance
+        )
+    except (TypeError, ValueError) as error:
+        parser.error(str(error))
+    try:
+        trvg_ambiguity_shield.validate_cas_inputs(
+            enabled=bool(args.trvg_cas),
+            confidence_enabled=bool(args.trvg_confidence_gate),
+            save_main_snapshots=bool(args.save_main_snapshots),
+            trajectory_observer=bool(args.trajectory_observer),
+            use_trajectory_loss=bool(args.trvg_use_trajectory_loss),
+            buffer_type=args.buffer_type,
+            runner_type=args.runner_type,
+            ref_sample_per_task=args.ref_sample_per_task,
+            tail_quantile=args.trvg_cas_tail_quantile,
+            shield_strength=args.trvg_cas_shield_strength
         )
     except (TypeError, ValueError) as error:
         parser.error(str(error))
@@ -356,5 +406,10 @@ if __name__ == '__main__':
         print('TRVG confidence gate tasks\t\t', args.trvg_confidence_gate_tasks)
         print('TRVG confidence high quantile\t\t', args.trvg_confidence_high_quantile)
         print('TRVG confidence gate threshold\t\t', args.trvg_confidence_gate_threshold)
+    if args.trvg_cas:
+        print('TRVG CAS-C\t\t', args.trvg_cas)
+        print('TRVG CAS-C tasks\t\t', args.trvg_cas_tasks)
+        print('TRVG CAS-C tail quantile\t\t', args.trvg_cas_tail_quantile)
+        print('TRVG CAS-C shield strength\t\t', args.trvg_cas_shield_strength)
     print('seed\t\t', args.seed)
     main(opts=args)
