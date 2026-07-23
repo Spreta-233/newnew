@@ -10,6 +10,7 @@ import torchvision
 
 from continual_learning import coreset_buffer
 from continual_learning import trvg_snapshot_loss
+from coreset_selection import trvg_gradient_replacement
 import utils
 from dataset import single_task_dataset
 
@@ -18,7 +19,8 @@ class ContinualRunner(object):
     def __init__(self, local_path, model_params, transforms, train_params, selection_params, use_cuda,
                  task_dic, buffer_size, seed, replay_mode='full', selection_transforms=None,
                  extra_data_mode=None, buffer_type='coreset', trajectory_params=None,
-                 trajectory_transforms=None, trvg_selection_params=None, trvg_round_params=None):
+                 trajectory_transforms=None, trvg_selection_params=None, trvg_round_params=None,
+                 trvg_gradient_params=None):
         # make parameters
         self.local_path = local_path
         if not os.path.exists(self.local_path):
@@ -54,6 +56,16 @@ class ContinualRunner(object):
                 'observe_n': 0
             }
         self.trvg_round_params = trvg_round_params
+        if trvg_gradient_params is None:
+            trvg_gradient_params = {
+                'enabled': False,
+                'enabled_task_spec': 'all',
+                'enabled_task_ids': frozenset(range(len(self.task_dic))),
+                'observe_n': int(self.trvg_round_params.get('observe_n', 0)),
+                'similarity_threshold': 0.90,
+                'rvg_gap_tolerance': 0.10
+            }
+        self.trvg_gradient_params = trvg_gradient_params
         if self.trajectory_params.get('enabled', False):
             if self.buffer_type != 'coreset':
                 raise ValueError('trajectory_observer currently requires buffer_type=coreset')
@@ -84,10 +96,34 @@ class ContinualRunner(object):
         explicit_topk = bool(self.trvg_round_params.get('explicit_topk', False))
         topk = int(self.trvg_round_params.get('topk', 1))
         observe_n = int(self.trvg_round_params.get('observe_n', 0))
-        if topk < 1:
-            raise ValueError('trvg_topk must be greater than or equal to 1')
-        if observe_n < 0:
-            raise ValueError('trvg_observe_n must be greater than or equal to 0')
+        if int(self.trvg_gradient_params.get('observe_n', observe_n)) != observe_n:
+            raise ValueError('TRVG observe_n configuration mismatch')
+        trvg_gradient_replacement.validate_gradient_inputs(
+            enabled=bool(self.trvg_gradient_params.get('enabled', False)),
+            explicit_topk=explicit_topk,
+            use_trajectory_loss=bool(
+                self.trvg_selection_params.get('use_trajectory_loss', False)
+            ),
+            save_main_snapshots=bool(self.train_params.get('save_main_snapshots', 0)),
+            trajectory_observer=bool(self.trajectory_params.get('enabled', False)),
+            buffer_type=self.buffer_type,
+            runner_type='coreset',
+            ref_sample_per_task=self.selection_params['ref_train_params'].get(
+                'ref_sample_per_task'
+            ),
+            topk=topk,
+            observe_n=observe_n,
+            selection_steps=self.selection_params['selection_steps'],
+            buffer_size=self.buffer_size,
+            similarity_threshold=self.trvg_gradient_params.get(
+                'similarity_threshold', 0.90
+            ),
+            rvg_gap_tolerance=self.trvg_gradient_params.get('rvg_gap_tolerance', 0.10)
+        )
+        enabled_task_ids = self.trvg_gradient_params.get('enabled_task_ids', frozenset())
+        if any(type(task_id) is not int or task_id < 0 or task_id >= len(self.task_dic)
+               for task_id in enabled_task_ids):
+            raise ValueError('trvg_gradient_params contains an invalid internal task ID')
         if explicit_topk:
             if not self.trvg_selection_params.get('use_trajectory_loss', False):
                 raise ValueError('trvg_explicit_topk requires trvg_use_trajectory_loss=1')
@@ -101,7 +137,7 @@ class ContinualRunner(object):
                 raise ValueError('trvg_explicit_topk requires ref_sample_per_task=0')
             if topk > self.buffer_size:
                 raise ValueError('trvg_explicit_topk requires trvg_topk<=buffer_size')
-            if observe_n != 0:
+            if observe_n != 0 and not self.trvg_gradient_params.get('enabled', False):
                 raise ValueError(
                     'TRVG Stage 4 only supports trvg_observe_n=0. '
                     'Observe-n candidates are enabled in Stage 5.'
@@ -121,7 +157,8 @@ class ContinualRunner(object):
                 seed=self.seed,
                 selection_transforms=selection_transforms,
                 extra_data_mode=self.extra_data_mode,
-                trvg_round_params=self.trvg_round_params
+                trvg_round_params=self.trvg_round_params,
+                trvg_gradient_params=self.trvg_gradient_params
             )
         elif self.buffer_type == 'uniform':
             self.buffer = coreset_buffer.UniformBuffer(

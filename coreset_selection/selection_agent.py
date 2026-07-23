@@ -12,6 +12,7 @@ import utils
 from dataset import single_task_dataset
 from coreset_selection import coreset_selection_functions
 from coreset_selection import train_methods_for_selection
+from coreset_selection import trvg_gradient_replacement
 from functions import train_methods
 
 
@@ -142,7 +143,9 @@ class RhoSelectionAgent(object):
 
     def incremental_selection(self, x, y, select_size, id_list=None, loss_dic=None, loss_dic_dump_file=None,
                               verbose=True, class_pool=None, id2logit=None, ideal_logit=False,
-                              extra_data=None, explicit_topk=False, topk=1, observe_n=0):
+                              extra_data=None, explicit_topk=False, topk=1, observe_n=0,
+                              trvg_gradient_params=None, selected_task_id=None,
+                              outer_task_id=None):
         explicit_topk = bool(explicit_topk)
         topk = int(topk)
         observe_n = int(observe_n)
@@ -150,11 +153,30 @@ class RhoSelectionAgent(object):
             raise ValueError('trvg_topk must be greater than or equal to 1')
         if observe_n < 0:
             raise ValueError('trvg_observe_n must be greater than or equal to 0')
-        if explicit_topk and observe_n != 0:
+        gradient_enabled = bool(
+            trvg_gradient_params is not None
+            and trvg_gradient_params.get('enabled', False)
+        )
+        if trvg_gradient_params is not None and \
+                int(trvg_gradient_params.get('observe_n', observe_n)) != observe_n:
+            raise ValueError('TRVG observe_n configuration mismatch')
+        if explicit_topk and observe_n != 0 and not gradient_enabled:
             raise ValueError(
                 'TRVG Stage 4 only supports trvg_observe_n=0. '
                 'Observe-n candidates are enabled in Stage 5.'
             )
+        if gradient_enabled and not explicit_topk:
+            raise ValueError('trvg_grad_replace requires explicit_topk')
+        if gradient_enabled and selected_task_id is None:
+            raise ValueError('TRVG Stage 5 requires selected_task_id')
+        if gradient_enabled and outer_task_id is None:
+            raise ValueError('TRVG Stage 5 requires outer_task_id')
+        task_grad_enabled = bool(
+            gradient_enabled
+            and trvg_gradient_replacement.is_gradient_replacement_enabled_for_task(
+                trvg_gradient_params, selected_task_id
+            )
+        )
         self.last_selection_audit = None
         if select_size >= x.shape[0]:
             print('Warning: select size greater than data size', select_size, x.shape[0])
@@ -196,6 +218,7 @@ class RhoSelectionAgent(object):
         all_selected_ids = set()
         incremental_size = max(int(select_size / self.selection_steps), 1)
         round_addition_sizes = []
+        stage5_round_records = []
         init_model = utils.build_model(model_params=self.model_params)
         all_class_ids = get_class_dic(y=y)
         class_ids = {}
@@ -278,6 +301,7 @@ class RhoSelectionAgent(object):
             )
             init_model = result
         while len(all_selected_ids) < select_size:
+            round_index = len(round_addition_sizes)
             remaining_quota = select_size - len(all_selected_ids)
             if remaining_quota <= 0:
                 raise RuntimeError('TRVG selection remaining quota must be greater than 0')
@@ -294,10 +318,15 @@ class RhoSelectionAgent(object):
                         id_pool.add(d_id)
                 else:
                     id_pool.add(d_id)
+            available_unselected = len(id_pool)
+            round_n = 0
+            if task_grad_enabled:
+                round_n = min(observe_n, max(available_unselected - round_incremental_size, 0))
+            rank_incremental_size = round_incremental_size + round_n
             if bool(self.class_balance):
                 class_sizes = make_class_sizes(
                     class_ids=class_ids,
-                    incremental_size=round_incremental_size
+                    incremental_size=rank_incremental_size
                 )
             else:
                 class_sizes = None
@@ -309,16 +338,84 @@ class RhoSelectionAgent(object):
                 id_list=id_list,
                 id2logit=id2logit
             )
-            selected_data, _ = coreset_selection_functions.select_by_loss_diff(
+            transform_capture = None
+            ranking_transforms = self.transforms
+            if round_n > 0 and self.transforms is not None:
+                transform_capture = trvg_gradient_replacement.TransformOutputCapture(
+                    transform=self.transforms,
+                    ordered_ids=[int(di[0]) for di in rand_data]
+                )
+                ranking_transforms = transform_capture
+            ranked_data, id2round_rvg = coreset_selection_functions.select_by_loss_diff(
                 ref_loss_dic=ref_loss_dic,
                 rand_data=rand_data,
                 model=init_model,
-                incremental_size=round_incremental_size,
-                transforms=self.transforms,
+                incremental_size=rank_incremental_size,
+                transforms=ranking_transforms,
                 on_cuda=self.train_params['use_cuda'],
                 loss_params=self.train_params['loss_params'],
                 class_sizes=class_sizes
             )
+            if transform_capture is not None:
+                transform_capture.validate_complete()
+            initial_primary_data = ranked_data[:round_incremental_size]
+            observed_data = ranked_data[round_incremental_size:]
+            initial_primary_ids = [int(di[0]) for di in initial_primary_data]
+            observed_ids = [int(di[0]) for di in observed_data]
+            selected_data = initial_primary_data
+            candidate_records = []
+            replacement_count = 0
+            if round_n > 0:
+                if len(initial_primary_data) != round_incremental_size:
+                    raise RuntimeError('TRVG Stage 5 primary ranking size mismatch')
+                if len(observed_data) != round_n:
+                    raise RuntimeError('TRVG Stage 5 Observe-n ranking size mismatch')
+                ranked_by_id = {int(di[0]): di for di in ranked_data}
+
+                def gradient_provider(d_id):
+                    ranked_item = ranked_by_id[d_id]
+                    if transform_capture is None:
+                        preprocessed_sample = ranked_item[1]
+                    else:
+                        preprocessed_sample = transform_capture.outputs[d_id]
+                    return trvg_gradient_replacement.compute_per_sample_gradient(
+                        model=init_model,
+                        sample=preprocessed_sample,
+                        label=int(ranked_item[2])
+                    )
+
+                if self.train_params['use_cuda']:
+                    init_model.cuda()
+                try:
+                    final_primary_ids, candidate_records, replacement_count = \
+                        trvg_gradient_replacement.apply_gradient_replacement(
+                            primary_ids=initial_primary_ids,
+                            observed_ids=observed_ids,
+                            rvg_by_id=id2round_rvg,
+                            gradient_provider=gradient_provider,
+                            similarity_threshold=trvg_gradient_params['similarity_threshold'],
+                            rvg_gap_tolerance=trvg_gradient_params['rvg_gap_tolerance']
+                        )
+                finally:
+                    if self.train_params['use_cuda']:
+                        init_model.cpu()
+                selected_data = [ranked_by_id[d_id] for d_id in final_primary_ids]
+                if transform_capture is not None:
+                    transform_capture.outputs.clear()
+            else:
+                final_primary_ids = list(initial_primary_ids)
+            if task_grad_enabled:
+                stage5_round_records.append({
+                    'round_index': int(round_index),
+                    'remaining_before': int(remaining_quota),
+                    'round_k': int(round_incremental_size),
+                    'round_n': int(round_n),
+                    'initial_primary_ids': list(initial_primary_ids),
+                    'observed_ids': list(observed_ids),
+                    'final_primary_ids': list(final_primary_ids),
+                    'replacement_count': int(replacement_count),
+                    'candidate_records': candidate_records
+                })
             if explicit_topk:
                 selected_round_ids = [int(di[0]) for di in selected_data]
                 if len(selected_round_ids) != round_incremental_size:
@@ -371,10 +468,46 @@ class RhoSelectionAgent(object):
             init_model = trained_model
             print('finish selecting samples:', len(all_selected_ids))
         if explicit_topk:
-            self.last_selection_audit = {
+            audit = {
                 'round_count': len(round_addition_sizes),
                 'round_addition_sizes': list(round_addition_sizes)
             }
+            if task_grad_enabled:
+                decisions = [
+                    record['decision']
+                    for round_record in stage5_round_records
+                    for record in round_record['candidate_records']
+                ]
+                enabled_task_numbers = sorted(
+                    int(task_id) + 1
+                    for task_id in trvg_gradient_params.get('enabled_task_ids', set())
+                )
+                audit.update({
+                    'outer_task_id': int(outer_task_id),
+                    'selected_task_id': int(selected_task_id),
+                    'selected_task_number': int(selected_task_id) + 1,
+                    'is_current_task': int(selected_task_id) == int(outer_task_id),
+                    'gradient_enabled_for_selected_task': True,
+                    'enabled_task_numbers': enabled_task_numbers,
+                    'topk': int(topk),
+                    'observe_n': int(observe_n),
+                    'similarity_threshold': float(
+                        trvg_gradient_params['similarity_threshold']
+                    ),
+                    'rvg_gap_tolerance': float(
+                        trvg_gradient_params['rvg_gap_tolerance']
+                    ),
+                    'quota': int(select_size),
+                    'total_observed': len(decisions),
+                    'total_replacements': decisions.count('replace'),
+                    'total_reject_similarity': decisions.count('reject_similarity'),
+                    'total_reject_rvg_gap': decisions.count('reject_rvg_gap'),
+                    'total_reject_zero_gradient': decisions.count(
+                        'reject_zero_gradient'
+                    ),
+                    'round_records': stage5_round_records
+                })
+            self.last_selection_audit = audit
         if len(full_data_file) > 0:
             os.remove(full_data_file)
         # get selected data

@@ -9,13 +9,14 @@ import torchvision
 import random
 
 from coreset_selection import selection_agent
+from coreset_selection import trvg_gradient_replacement
 import utils
 
 
 class CoresetBuffer(object):
     def __init__(self, local_path, model_params, transforms, selection_params, buffer_size, use_cuda,
                  task_dic, seed, selection_transforms=None, extra_data_mode=None,
-                 trvg_round_params=None):
+                 trvg_round_params=None, trvg_gradient_params=None):
         self.local_path = local_path
         if not os.path.exists(self.local_path):
             os.makedirs(self.local_path)
@@ -35,6 +36,16 @@ class CoresetBuffer(object):
                 'observe_n': 0
             }
         self.trvg_round_params = trvg_round_params
+        if trvg_gradient_params is None:
+            trvg_gradient_params = {
+                'enabled': False,
+                'enabled_task_spec': 'all',
+                'enabled_task_ids': frozenset(),
+                'observe_n': int(self.trvg_round_params.get('observe_n', 0)),
+                'similarity_threshold': 0.90,
+                'rvg_gap_tolerance': 0.10
+            }
+        self.trvg_gradient_params = trvg_gradient_params
         # build coreset selector
         self.coreset_selector = selection_agent.RhoSelectionAgent(
             local_path=self.local_path,
@@ -67,10 +78,23 @@ class CoresetBuffer(object):
         explicit_topk = bool(self.trvg_round_params.get('explicit_topk', False))
         topk = int(self.trvg_round_params.get('topk', 1))
         observe_n = int(self.trvg_round_params.get('observe_n', 0))
+        stage5_enabled = bool(self.trvg_gradient_params.get('enabled', False))
         if explicit_topk:
             print(
                 '[TRVG-STAGE4-CONFIG] task={} explicit_topk=1 topk={} observe_n={}'.format(
                     task_id, topk, observe_n
+                )
+            )
+        if stage5_enabled:
+            print(
+                '[TRVG-STAGE5-CONFIG] outer_task={} enabled=1 enabled_tasks={} topk={} '
+                'observe_n={} similarity_threshold={:.6f} rvg_gap_tolerance={:.6f}'.format(
+                    task_id,
+                    str(self.trvg_gradient_params.get('enabled_task_spec', 'all')).strip(),
+                    topk,
+                    observe_n,
+                    float(self.trvg_gradient_params.get('similarity_threshold', 0.90)),
+                    float(self.trvg_gradient_params.get('rvg_gap_tolerance', 0.10))
                 )
             )
         # distribute buffer size to each task
@@ -156,7 +180,15 @@ class CoresetBuffer(object):
                 extra_data=extra_data,
                 explicit_topk=explicit_topk,
                 topk=topk,
-                observe_n=observe_n
+                observe_n=observe_n,
+                trvg_gradient_params=self.trvg_gradient_params,
+                selected_task_id=i,
+                outer_task_id=task_id
+            )
+            self._handle_stage5_selection(
+                outer_task_id=task_id,
+                selected_task_id=i,
+                quota=task_sizes[i]
             )
             self.coreset_selector.clear_path()
             # update data and id2task
@@ -221,7 +253,15 @@ class CoresetBuffer(object):
             extra_data=extra_data,
             explicit_topk=explicit_topk,
             topk=topk,
-            observe_n=observe_n
+            observe_n=observe_n,
+            trvg_gradient_params=self.trvg_gradient_params,
+            selected_task_id=task_id,
+            outer_task_id=task_id
+        )
+        self._handle_stage5_selection(
+            outer_task_id=task_id,
+            selected_task_id=task_id,
+            quota=cur_select_size
         )
         if explicit_topk:
             audit = self.coreset_selector.last_selection_audit
@@ -247,6 +287,52 @@ class CoresetBuffer(object):
         # update data
         self.data = new_data
         self.id2task = new_id2task
+
+    def _handle_stage5_selection(self, outer_task_id, selected_task_id, quota):
+        if not self.trvg_gradient_params.get('enabled', False):
+            return
+        observe_n = int(self.trvg_gradient_params.get('observe_n', 0))
+        if observe_n <= 0:
+            return
+        task_enabled = trvg_gradient_replacement.is_gradient_replacement_enabled_for_task(
+            self.trvg_gradient_params, selected_task_id
+        )
+        if not task_enabled:
+            print(
+                '[TRVG-STAGE5-SKIP] outer_task={} selected_task={} selected_task_number={} '
+                'task_enabled=0 reason=task_not_enabled'.format(
+                    outer_task_id, selected_task_id, selected_task_id + 1
+                )
+            )
+            return
+        audit = self.coreset_selector.last_selection_audit
+        if audit is None or not audit.get('gradient_enabled_for_selected_task', False):
+            raise RuntimeError('TRVG Stage 5 selection audit is missing')
+        if int(audit['quota']) != int(quota):
+            raise RuntimeError('TRVG Stage 5 audit quota mismatch')
+        audit_path = os.path.join(
+            os.path.dirname(self.local_path),
+            'trvg_gradient_replacement',
+            'after_task_{:02d}'.format(int(outer_task_id)),
+            'selected_task_{:02d}.pt'.format(int(selected_task_id))
+        )
+        trvg_gradient_replacement.atomic_save_audit(audit, audit_path)
+        print(
+            '[TRVG-STAGE5] outer_task={} selected_task={} selected_task_number={} '
+            'task_enabled=1 quota={} rounds={} observed={} replacements={} '
+            'reject_similarity={} reject_rvg_gap={} reject_zero_gradient={}'.format(
+                outer_task_id,
+                selected_task_id,
+                selected_task_id + 1,
+                quota,
+                audit['round_count'],
+                audit['total_observed'],
+                audit['total_replacements'],
+                audit['total_reject_similarity'],
+                audit['total_reject_rvg_gap'],
+                audit['total_reject_zero_gradient']
+            )
+        )
 
     @staticmethod
     def _validate_current_task_ref_loss_dic(ref_loss_dic, cur_id_list, task_id):

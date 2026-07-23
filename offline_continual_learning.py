@@ -6,6 +6,7 @@ import numpy as np
 
 import utils
 from continual_learning import continual_runner
+from coreset_selection import trvg_gradient_replacement
 from dataset import idataset
 
 
@@ -50,6 +51,10 @@ def main(opts):
         idataset.get_dataset(
             opts=opts
         )
+    enabled_task_ids = trvg_gradient_replacement.parse_enabled_task_numbers(
+        task_spec=str(opts.trvg_grad_replace_tasks),
+        total_task_count=len(task_dic)
+    )
     # modify selection params
     selection_params = make_selection_params(opts=opts)
     for k in selection_params.keys():
@@ -81,6 +86,14 @@ def main(opts):
         'topk': int(opts.trvg_topk),
         'observe_n': int(opts.trvg_observe_n)
     }
+    trvg_gradient_params = {
+        'enabled': bool(opts.trvg_grad_replace),
+        'enabled_task_spec': str(opts.trvg_grad_replace_tasks),
+        'enabled_task_ids': frozenset(enabled_task_ids),
+        'observe_n': int(opts.trvg_observe_n),
+        'similarity_threshold': float(opts.trvg_grad_similarity_threshold),
+        'rvg_gap_tolerance': float(opts.trvg_rvg_gap_tolerance)
+    }
     if opts.beta > 0:
         train_params['beta'] = opts.beta
     if opts.runner_type == 'coreset':
@@ -101,7 +114,8 @@ def main(opts):
             trajectory_params=trajectory_params,
             trajectory_transforms=eval_transforms,
             trvg_selection_params=trvg_selection_params,
-            trvg_round_params=trvg_round_params
+            trvg_round_params=trvg_round_params,
+            trvg_gradient_params=trvg_gradient_params
         )
     else:
         raise ValueError('Invalid runner type')
@@ -178,7 +192,15 @@ if __name__ == '__main__':
     parser.add_argument('--trvg_topk', type=int, default=1,
                         help='samples added by each explicit TRVG selection round (default: 1)')
     parser.add_argument('--trvg_observe_n', type=int, default=0,
-                        help='reserved Stage 5 Observe-n candidate count (default: 0)')
+                        help='Stage 5 Observe-n candidate count (default: 0)')
+    parser.add_argument('--trvg_grad_replace', type=int, default=0, choices=[0, 1],
+                        help='enable Stage 5 gradient redundancy replacement (default: 0)')
+    parser.add_argument('--trvg_grad_replace_tasks', type=str, default='all',
+                        help='enabled 1-based task numbers: all, none, or comma list (default: all)')
+    parser.add_argument('--trvg_grad_similarity_threshold', type=float, default=0.90,
+                        help='maximum accepted gradient cosine similarity (default: 0.90)')
+    parser.add_argument('--trvg_rvg_gap_tolerance', type=float, default=0.10,
+                        help='maximum accepted RVG loss (default: 0.10)')
     parser.add_argument('--seed', type=int)
     args = parser.parse_args()
 
@@ -190,10 +212,25 @@ if __name__ == '__main__':
         parser.error('trajectory_observer requires save_main_snapshots=1')
     if args.trajectory_observer and args.buffer_type != 'coreset':
         parser.error('trajectory_observer currently requires buffer_type=coreset')
-    if args.trvg_topk < 1:
-        parser.error('trvg_topk must be greater than or equal to 1')
-    if args.trvg_observe_n < 0:
-        parser.error('trvg_observe_n must be greater than or equal to 0')
+    try:
+        trvg_gradient_replacement.validate_gradient_inputs(
+            enabled=bool(args.trvg_grad_replace),
+            explicit_topk=bool(args.trvg_explicit_topk),
+            use_trajectory_loss=bool(args.trvg_use_trajectory_loss),
+            save_main_snapshots=bool(args.save_main_snapshots),
+            trajectory_observer=bool(args.trajectory_observer),
+            buffer_type=args.buffer_type,
+            runner_type=args.runner_type,
+            ref_sample_per_task=args.ref_sample_per_task,
+            topk=args.trvg_topk,
+            observe_n=args.trvg_observe_n,
+            selection_steps=args.selection_steps,
+            buffer_size=args.buffer_size,
+            similarity_threshold=args.trvg_grad_similarity_threshold,
+            rvg_gap_tolerance=args.trvg_rvg_gap_tolerance
+        )
+    except (TypeError, ValueError) as error:
+        parser.error(str(error))
     if args.trvg_explicit_topk:
         if not args.trvg_use_trajectory_loss:
             parser.error('trvg_explicit_topk requires trvg_use_trajectory_loss=1')
@@ -209,7 +246,7 @@ if __name__ == '__main__':
             parser.error('trvg_explicit_topk requires ref_sample_per_task=0')
         if args.trvg_topk > args.buffer_size:
             parser.error('trvg_explicit_topk requires trvg_topk<=buffer_size')
-        if args.trvg_observe_n != 0:
+        if args.trvg_observe_n != 0 and not args.trvg_grad_replace:
             parser.error(
                 'TRVG Stage 4 only supports trvg_observe_n=0. '
                 'Observe-n candidates are enabled in Stage 5.'
@@ -273,5 +310,10 @@ if __name__ == '__main__':
         print('TRVG explicit top-k\t\t', args.trvg_explicit_topk)
         print('TRVG top-k\t\t', args.trvg_topk)
         print('TRVG observe-n\t\t', args.trvg_observe_n)
+    if args.trvg_grad_replace:
+        print('TRVG gradient replacement\t\t', args.trvg_grad_replace)
+        print('TRVG gradient replacement tasks\t\t', args.trvg_grad_replace_tasks)
+        print('TRVG gradient similarity threshold\t\t', args.trvg_grad_similarity_threshold)
+        print('TRVG RVG gap tolerance\t\t', args.trvg_rvg_gap_tolerance)
     print('seed\t\t', args.seed)
     main(opts=args)
