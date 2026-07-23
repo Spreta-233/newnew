@@ -6,6 +6,7 @@ import numpy as np
 
 import utils
 from continual_learning import continual_runner
+from continual_learning import trvg_confidence_gate
 from coreset_selection import trvg_gradient_replacement
 from dataset import idataset
 
@@ -55,6 +56,10 @@ def main(opts):
         task_spec=str(opts.trvg_grad_replace_tasks),
         total_task_count=len(task_dic)
     )
+    parsed_confidence_task_ids = trvg_confidence_gate.parse_enabled_task_numbers(
+        task_spec=str(opts.trvg_confidence_gate_tasks),
+        total_task_count=len(task_dic)
+    )
     # modify selection params
     selection_params = make_selection_params(opts=opts)
     for k in selection_params.keys():
@@ -94,6 +99,13 @@ def main(opts):
         'similarity_threshold': float(opts.trvg_grad_similarity_threshold),
         'rvg_gap_tolerance': float(opts.trvg_rvg_gap_tolerance)
     }
+    trvg_confidence_params = {
+        'enabled': bool(opts.trvg_confidence_gate),
+        'enabled_task_spec': str(opts.trvg_confidence_gate_tasks),
+        'enabled_task_ids': frozenset(parsed_confidence_task_ids),
+        'high_quantile': float(opts.trvg_confidence_high_quantile),
+        'gate_threshold': float(opts.trvg_confidence_gate_threshold)
+    }
     if opts.beta > 0:
         train_params['beta'] = opts.beta
     if opts.runner_type == 'coreset':
@@ -115,7 +127,8 @@ def main(opts):
             trajectory_transforms=eval_transforms,
             trvg_selection_params=trvg_selection_params,
             trvg_round_params=trvg_round_params,
-            trvg_gradient_params=trvg_gradient_params
+            trvg_gradient_params=trvg_gradient_params,
+            trvg_confidence_params=trvg_confidence_params
         )
     else:
         raise ValueError('Invalid runner type')
@@ -201,6 +214,14 @@ if __name__ == '__main__':
                         help='maximum accepted gradient cosine similarity (default: 0.90)')
     parser.add_argument('--trvg_rvg_gap_tolerance', type=float, default=0.10,
                         help='maximum accepted RVG loss (default: 0.10)')
+    parser.add_argument('--trvg_confidence_gate', type=int, default=0, choices=[0, 1],
+                        help='enable Stage 6 confidence-gated reference loss (default: 0)')
+    parser.add_argument('--trvg_confidence_gate_tasks', type=str, default='all',
+                        help='enabled 1-based task numbers: all, none, or comma list (default: all)')
+    parser.add_argument('--trvg_confidence_high_quantile', type=float, default=0.20,
+                        help='highest confidence-gated trajectory quantile (default: 0.20)')
+    parser.add_argument('--trvg_confidence_gate_threshold', type=float, default=0.50,
+                        help='normalized low-confidence gate threshold (default: 0.50)')
     parser.add_argument('--seed', type=int)
     args = parser.parse_args()
 
@@ -228,6 +249,21 @@ if __name__ == '__main__':
             buffer_size=args.buffer_size,
             similarity_threshold=args.trvg_grad_similarity_threshold,
             rvg_gap_tolerance=args.trvg_rvg_gap_tolerance
+        )
+    except (TypeError, ValueError) as error:
+        parser.error(str(error))
+    try:
+        trvg_confidence_gate.validate_confidence_gate_inputs(
+            enabled=bool(args.trvg_confidence_gate),
+            save_main_snapshots=bool(args.save_main_snapshots),
+            trajectory_observer=bool(args.trajectory_observer),
+            use_trajectory_loss=bool(args.trvg_use_trajectory_loss),
+            buffer_type=args.buffer_type,
+            runner_type=args.runner_type,
+            ref_sample_per_task=args.ref_sample_per_task,
+            base_quantile=args.trajectory_base_quantile,
+            high_quantile=args.trvg_confidence_high_quantile,
+            gate_threshold=args.trvg_confidence_gate_threshold
         )
     except (TypeError, ValueError) as error:
         parser.error(str(error))
@@ -315,5 +351,10 @@ if __name__ == '__main__':
         print('TRVG gradient replacement tasks\t\t', args.trvg_grad_replace_tasks)
         print('TRVG gradient similarity threshold\t\t', args.trvg_grad_similarity_threshold)
         print('TRVG RVG gap tolerance\t\t', args.trvg_rvg_gap_tolerance)
+    if args.trvg_confidence_gate:
+        print('TRVG confidence gate\t\t', args.trvg_confidence_gate)
+        print('TRVG confidence gate tasks\t\t', args.trvg_confidence_gate_tasks)
+        print('TRVG confidence high quantile\t\t', args.trvg_confidence_high_quantile)
+        print('TRVG confidence gate threshold\t\t', args.trvg_confidence_gate_threshold)
     print('seed\t\t', args.seed)
     main(opts=args)

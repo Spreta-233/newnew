@@ -9,6 +9,7 @@ from torch.utils.data import Subset
 import torchvision
 
 from continual_learning import coreset_buffer
+from continual_learning import trvg_confidence_gate
 from continual_learning import trvg_snapshot_loss
 from coreset_selection import trvg_gradient_replacement
 import utils
@@ -20,7 +21,7 @@ class ContinualRunner(object):
                  task_dic, buffer_size, seed, replay_mode='full', selection_transforms=None,
                  extra_data_mode=None, buffer_type='coreset', trajectory_params=None,
                  trajectory_transforms=None, trvg_selection_params=None, trvg_round_params=None,
-                 trvg_gradient_params=None):
+                 trvg_gradient_params=None, trvg_confidence_params=None):
         # make parameters
         self.local_path = local_path
         if not os.path.exists(self.local_path):
@@ -66,6 +67,15 @@ class ContinualRunner(object):
                 'rvg_gap_tolerance': 0.10
             }
         self.trvg_gradient_params = trvg_gradient_params
+        if trvg_confidence_params is None:
+            trvg_confidence_params = {
+                'enabled': False,
+                'enabled_task_spec': 'all',
+                'enabled_task_ids': frozenset(range(len(self.task_dic))),
+                'high_quantile': 0.20,
+                'gate_threshold': 0.50
+            }
+        self.trvg_confidence_params = trvg_confidence_params
         if self.trajectory_params.get('enabled', False):
             if self.buffer_type != 'coreset':
                 raise ValueError('trajectory_observer currently requires buffer_type=coreset')
@@ -124,6 +134,28 @@ class ContinualRunner(object):
         if any(type(task_id) is not int or task_id < 0 or task_id >= len(self.task_dic)
                for task_id in enabled_task_ids):
             raise ValueError('trvg_gradient_params contains an invalid internal task ID')
+        confidence_task_ids = self.trvg_confidence_params.get(
+            'enabled_task_ids', frozenset()
+        )
+        if any(type(task_id) is not int or task_id < 0 or task_id >= len(self.task_dic)
+               for task_id in confidence_task_ids):
+            raise ValueError('trvg_confidence_params contains an invalid internal task ID')
+        trvg_confidence_gate.validate_confidence_gate_inputs(
+            enabled=bool(self.trvg_confidence_params.get('enabled', False)),
+            save_main_snapshots=bool(self.train_params.get('save_main_snapshots', 0)),
+            trajectory_observer=bool(self.trajectory_params.get('enabled', False)),
+            use_trajectory_loss=bool(
+                self.trvg_selection_params.get('use_trajectory_loss', False)
+            ),
+            buffer_type=self.buffer_type,
+            runner_type='coreset',
+            ref_sample_per_task=self.selection_params['ref_train_params'].get(
+                'ref_sample_per_task'
+            ),
+            base_quantile=base_quantile,
+            high_quantile=self.trvg_confidence_params.get('high_quantile', 0.20),
+            gate_threshold=self.trvg_confidence_params.get('gate_threshold', 0.50)
+        )
         if explicit_topk:
             if not self.trvg_selection_params.get('use_trajectory_loss', False):
                 raise ValueError('trvg_explicit_topk requires trvg_use_trajectory_loss=1')
@@ -177,6 +209,7 @@ class ContinualRunner(object):
         self.task_cnts = []
         self.current_task_main_snapshots = {}
         self.current_task_trajectory_observer = None
+        self.current_task_confidence_gate = None
 
     @staticmethod
     def _main_snapshot_milestones(total_epochs):
@@ -229,6 +262,7 @@ class ContinualRunner(object):
     def train_single_task(self, train_loader, eval_loaders, verbose=True, do_evaluation=True):
         self.current_task_main_snapshots = {}
         self.current_task_trajectory_observer = None
+        self.current_task_confidence_gate = None
         save_main_snapshots = bool(self.train_params.get('save_main_snapshots', 0))
         if save_main_snapshots:
             snapshot_milestones = self._main_snapshot_milestones(self.train_params['epochs'])
@@ -440,13 +474,112 @@ class ContinualRunner(object):
             raise ValueError('TRVG stage 3 base_loss contains NaN or Inf')
         if bool((base_loss < 0).any()):
             raise ValueError('TRVG stage 3 base_loss must be non-negative')
+        task_confidence_enabled = trvg_confidence_gate.is_confidence_gate_enabled_for_task(
+            self.trvg_confidence_params, self.seen_tasks
+        )
+        if task_confidence_enabled:
+            confidence_result = self.current_task_confidence_gate
+            if confidence_result is None:
+                raise RuntimeError(
+                    'TRVG Stage 6 enabled task is missing its confidence gate result'
+                )
+            trvg_confidence_gate.validate_confidence_gate_result(confidence_result)
+            if int(confidence_result['task_id']) != self.seen_tasks:
+                raise RuntimeError('TRVG Stage 6 confidence result task mismatch')
+            if int(confidence_result['candidate_count']) != candidate_count:
+                raise RuntimeError('TRVG Stage 6 confidence result candidate count mismatch')
+            if not torch.equal(confidence_result['global_sample_ids'], global_sample_ids):
+                raise RuntimeError('TRVG Stage 6 confidence result global ID mismatch')
+            if not torch.equal(confidence_result['labels'], labels):
+                raise RuntimeError('TRVG Stage 6 confidence result label mismatch')
+            if not torch.equal(confidence_result['base_loss'], base_loss):
+                raise RuntimeError('TRVG Stage 6 confidence result changed observer base loss')
+            reference_loss = confidence_result['confidence_adjusted_loss'].detach().to(
+                device='cpu'
+            )
+        else:
+            reference_loss = base_loss
+        if not bool(torch.isfinite(reference_loss).all()):
+            raise ValueError('TRVG trajectory reference loss contains NaN or Inf')
+        if bool((reference_loss < 0).any()):
+            raise ValueError('TRVG trajectory reference loss must be non-negative')
         trajectory_ref_loss_dic = {
             int(global_id): float(loss)
-            for global_id, loss in zip(global_sample_ids.tolist(), base_loss.tolist())
+            for global_id, loss in zip(global_sample_ids.tolist(), reference_loss.tolist())
         }
         if len(trajectory_ref_loss_dic) != candidate_count:
             raise RuntimeError('TRVG stage 3 trajectory reference loss dictionary size mismatch')
         return trajectory_ref_loss_dic
+
+    def _apply_current_task_confidence_gate(self):
+        if not self.trvg_confidence_params.get('enabled', False):
+            return
+        observer = self.current_task_trajectory_observer
+        if observer is None:
+            raise RuntimeError('TRVG Stage 6 requires the current raw trajectory observer')
+        task_enabled = trvg_confidence_gate.is_confidence_gate_enabled_for_task(
+            self.trvg_confidence_params, self.seen_tasks
+        )
+        print(
+            '[TRVG-STAGE6-CONFIG] task={} enabled=1 task_enabled={} enabled_tasks={} '
+            'alpha={:.6f} beta={:.6f} threshold={:.6f}'.format(
+                self.seen_tasks,
+                int(task_enabled),
+                str(self.trvg_confidence_params.get(
+                    'enabled_task_spec', 'all'
+                )).strip(),
+                float(self.trajectory_params.get('base_quantile', 0.10)),
+                float(self.trvg_confidence_params.get('high_quantile', 0.20)),
+                float(self.trvg_confidence_params.get('gate_threshold', 0.50))
+            )
+        )
+        if not task_enabled:
+            print(
+                '[TRVG-STAGE6-SKIP] task={} task_number={} task_enabled=0 '
+                'reason=task_not_enabled'.format(self.seen_tasks, self.seen_tasks + 1)
+            )
+            return
+        confidence_result = trvg_confidence_gate.compute_confidence_gate(
+            observer=observer,
+            high_quantile=float(
+                self.trvg_confidence_params.get('high_quantile', 0.20)
+            ),
+            gate_threshold=float(
+                self.trvg_confidence_params.get('gate_threshold', 0.50)
+            )
+        )
+        audit_path = os.path.join(
+            self.local_path,
+            'trvg_confidence_gate',
+            'task_{:02d}'.format(self.seen_tasks),
+            'confidence_gate.pt'
+        )
+        trvg_confidence_gate.atomic_save_confidence_audit(
+            audit=confidence_result,
+            output_path=audit_path
+        )
+        self.current_task_confidence_gate = confidence_result
+        mean_confidence = confidence_result['mean_true_label_confidence']
+        gate_strength = confidence_result['confidence_gate_strength']
+        effective_quantile = confidence_result['effective_quantile']
+        adjustment_delta = confidence_result['adjustment_delta']
+        print(
+            '[TRVG-STAGE6] task={} candidates={} shifted={} mean_conf_min={:.8f} '
+            'mean_conf_mean={:.8f} mean_conf_max={:.8f} gate_mean={:.8f} '
+            'q_mean={:.8f} delta_mean={:.8f} delta_max={:.8f} path={}'.format(
+                self.seen_tasks,
+                confidence_result['candidate_count'],
+                confidence_result['shifted_count'],
+                float(mean_confidence.min()),
+                float(mean_confidence.mean()),
+                float(mean_confidence.max()),
+                float(gate_strength.mean()),
+                float(effective_quantile.mean()),
+                float(adjustment_delta.mean()),
+                float(adjustment_delta.max()),
+                audit_path
+            )
+        )
 
     def update_buffer(self, full_train_loader, sub_loader, next_loader=None):
         # make current x and y
@@ -475,33 +608,62 @@ class ContinualRunner(object):
                 id_bias=int(self.buffer.id_bias),
                 output_path=trajectory_path
             )
+            if self.trvg_confidence_params.get('enabled', False):
+                self._apply_current_task_confidence_gate()
         if self.trvg_selection_params.get('use_trajectory_loss', False):
-            print(
-                '[TRVG-STAGE3-CONFIG] task={} source=trajectory_base_loss '
-                'k=1 skip_reference_model=1'.format(self.seen_tasks)
-            )
+            task_confidence_enabled = \
+                trvg_confidence_gate.is_confidence_gate_enabled_for_task(
+                    self.trvg_confidence_params, self.seen_tasks
+                )
+            if task_confidence_enabled:
+                print(
+                    '[TRVG-STAGE3-CONFIG] task={} source=confidence_adjusted_loss '
+                    'k=1 skip_reference_model=1'.format(self.seen_tasks)
+                )
+            else:
+                print(
+                    '[TRVG-STAGE3-CONFIG] task={} source=trajectory_base_loss '
+                    'k=1 skip_reference_model=1'.format(self.seen_tasks)
+                )
             trajectory_ref_loss_dic = self._build_trajectory_ref_loss_dic(
                 cur_x=cur_x,
                 cur_y=cur_y
             )
-            base_losses = np.array(list(trajectory_ref_loss_dic.values()), dtype=np.float64)
+            reference_losses = np.array(
+                list(trajectory_ref_loss_dic.values()), dtype=np.float64
+            )
             global_ids = list(trajectory_ref_loss_dic.keys())
             ref_loss_path = os.path.join(
                 self.local_path, 'buffer', 'ref_loss_dic' + str(self.seen_tasks) + '.pkl'
             )
-            print(
-                '[TRVG-STAGE3] task={} candidates={} ids={}-{} base_min={:.8f} '
-                'base_mean={:.8f} base_max={:.8f} ref_loss_path={}'.format(
-                    self.seen_tasks,
-                    len(trajectory_ref_loss_dic),
-                    min(global_ids),
-                    max(global_ids),
-                    float(base_losses.min()),
-                    float(base_losses.mean()),
-                    float(base_losses.max()),
-                    ref_loss_path
+            if task_confidence_enabled:
+                print(
+                    '[TRVG-STAGE3] task={} candidates={} ids={}-{} reference_min={:.8f} '
+                    'reference_mean={:.8f} reference_max={:.8f} ref_loss_path={}'.format(
+                        self.seen_tasks,
+                        len(trajectory_ref_loss_dic),
+                        min(global_ids),
+                        max(global_ids),
+                        float(reference_losses.min()),
+                        float(reference_losses.mean()),
+                        float(reference_losses.max()),
+                        ref_loss_path
+                    )
                 )
-            )
+            else:
+                print(
+                    '[TRVG-STAGE3] task={} candidates={} ids={}-{} base_min={:.8f} '
+                    'base_mean={:.8f} base_max={:.8f} ref_loss_path={}'.format(
+                        self.seen_tasks,
+                        len(trajectory_ref_loss_dic),
+                        min(global_ids),
+                        max(global_ids),
+                        float(reference_losses.min()),
+                        float(reference_losses.mean()),
+                        float(reference_losses.max()),
+                        ref_loss_path
+                    )
+                )
         else:
             trajectory_ref_loss_dic = None
         if 'beta' in self.train_params:
@@ -560,3 +722,4 @@ class ContinualRunner(object):
         if dump_buffer:
             self.buffer.dump_data(task_id=self.seen_tasks)
         self.seen_tasks += 1
+        self.current_task_confidence_gate = None
